@@ -94,7 +94,10 @@ fn start_network_sync_job(pnr_name: String, sync_minutes: u64, endpoint: String,
             match get_archive_record(&pnr_client_bg, &pnr_name).await {
                 Ok(latest) if latest.address == current_addr => {}
                 Ok(latest) => {
-                    info!("Network sync: PNR {} changed to {} during push; syncing on next tick", pnr_name, latest.address);
+                    // Sync the newer archive straight away, rather than waiting a whole interval
+                    // (with steady writes, every push could otherwise be overtaken).
+                    info!("Network sync: PNR {} changed to {} during push; syncing it now", pnr_name, latest.address);
+                    interval.reset_immediately();
                     continue;
                 }
                 Err(e) => {

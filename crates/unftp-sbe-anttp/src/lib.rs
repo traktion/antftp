@@ -32,15 +32,17 @@ pub struct ResolvedArchive {
 }
 
 impl ResolvedArchive {
-    /// Extracts the archive record from a PNR zone.
+    /// Extracts the archive record from a PNR zone. Only an `A` root record holds an address.
     pub fn from_zone(zone: &PnrZone) -> std::result::Result<Self, String> {
         let record = zone.records.get(ARCHIVE_RECORD)
             .ok_or_else(|| format!("PNR zone '{}' has no root record", zone.name))?;
-        if record.address.is_empty() {
-            return Err(format!("PNR zone '{}' root record has no address", zone.name));
+        if record.record_type != PnrRecordType::A as i32 {
+            return Err(format!("PNR zone '{}' root record is not an A record", zone.name));
         }
+        let address = record.address.clone().filter(|address| !address.is_empty())
+            .ok_or_else(|| format!("PNR zone '{}' root record has no address", zone.name))?;
         Ok(ResolvedArchive {
-            address: record.address.clone(),
+            address,
             ttl: record.ttl,
             is_mutable: zone.personal_address.is_some(),
         })
@@ -50,21 +52,22 @@ impl ResolvedArchive {
 /// Looks up the PNR zone `name` and returns its archive record.
 pub async fn get_archive_record(pnr_client: &PnrServiceClient<Channel>, name: &str) -> std::result::Result<ResolvedArchive, String> {
     let mut client = pnr_client.clone();
-    let response = client.get_pnr(tonic::Request::new(GetPnrRequest { name: name.to_string() })).await
+    let response = client.get_pnr(tonic::Request::new(GetPnrRequest { name: name.to_string(), ..Default::default() })).await
         .map_err(|e| format!("Failed to resolve PNR name '{}': {}", name, e))?;
     let zone = response.into_inner().pnr_zone
         .ok_or_else(|| format!("PNR zone '{}' not found in response", name))?;
     ResolvedArchive::from_zone(&zone)
 }
 
-/// Points the archive record of the PNR zone `name` at `address`.
+/// Points the archive (`A`) record of the PNR zone `name` at `address`, keeping its TTL.
 pub async fn update_archive_record(pnr_client: &PnrServiceClient<Channel>, name: &str, address: String, ttl: u64, store_type: Option<String>) -> std::result::Result<(), String> {
     let mut client = pnr_client.clone();
     let request = tonic::Request::new(UpdatePnrRecordRequest {
         name: name.to_string(),
         record: ARCHIVE_RECORD.to_string(),
-        pnr_record: Some(PnrRecord { address, record_type: PnrRecordType::A as i32, ttl }),
+        pnr_record: Some(PnrRecord { address: Some(address), record_type: PnrRecordType::A as i32, ttl, text: None }),
         store_type,
+        data_seed: None,
     });
     client.update_pnr_record(request).await
         .map(|_| ())
@@ -489,10 +492,11 @@ mod tests {
         PnrZone {
             name: "traktion".to_string(),
             records: records.into_iter()
-                .map(|(key, address, ttl)| (key.to_string(), PnrRecord { address: address.to_string(), record_type: PnrRecordType::A as i32, ttl }))
+                .map(|(key, address, ttl)| (key.to_string(), PnrRecord { address: Some(address.to_string()), record_type: PnrRecordType::A as i32, ttl, text: None }))
                 .collect(),
             resolver_address: Some("resolver".to_string()),
             personal_address: personal_address.map(|s| s.to_string()),
+            ..Default::default()
         }
     }
 
@@ -510,6 +514,13 @@ mod tests {
     }
 
     #[test]
+    fn test_resolved_archive_rejects_non_a_root_record() {
+        let mut txt_zone = zone(vec![], None);
+        txt_zone.records.insert(ARCHIVE_RECORD.to_string(), PnrRecord { address: None, record_type: PnrRecordType::Txt as i32, ttl: 60, text: Some("hello".to_string()) });
+        assert!(ResolvedArchive::from_zone(&txt_zone).unwrap_err().contains("not an A record"));
+    }
+
+    #[test]
     fn test_resolved_archive_missing_root_record() {
         assert!(ResolvedArchive::from_zone(&zone(vec![("www", "other", 30)], None)).is_err());
         assert!(ResolvedArchive::from_zone(&zone(vec![("", "", 30)], None)).is_err());
@@ -519,7 +530,7 @@ mod tests {
     mod mock_pnr {
         use super::*;
         use crate::proto::pnr::pnr_service_server::{PnrService, PnrServiceServer};
-        use crate::proto::pnr::{CreatePnrRequest, PnrResponse, UpdatePnrRequest};
+        use crate::proto::pnr::{CreatePnrRequest, GetPnrRecordRequest, PnrRecordResponse, PnrResponse, UpdatePnrRequest};
         use tonic::{Request, Response, Status};
 
         pub struct MockPnr {
@@ -533,6 +544,9 @@ mod tests {
             }
             async fn update_pnr(&self, _: Request<UpdatePnrRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
                 Err(Status::unimplemented("update_pnr"))
+            }
+            async fn get_pnr_record(&self, _: Request<GetPnrRecordRequest>) -> std::result::Result<Response<PnrRecordResponse>, Status> {
+                Err(Status::unimplemented("get_pnr_record"))
             }
             async fn update_pnr_record(&self, request: Request<UpdatePnrRecordRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
                 let req = request.into_inner();
@@ -613,9 +627,9 @@ mod tests {
 
         let zone = zone_state.read().await;
         let root = zone.records.get(ARCHIVE_RECORD).unwrap();
-        assert_eq!(root.address, "archive2");
+        assert_eq!(root.address.as_deref(), Some("archive2"));
         assert_eq!(root.ttl, 120, "existing TTL is preserved");
-        assert_eq!(zone.records.get("www").unwrap().address, "other", "other records untouched");
+        assert_eq!(zone.records.get("www").unwrap().address.as_deref(), Some("other"), "other records untouched");
         drop(zone);
 
         anttp.resolve_pnr().await.unwrap();
