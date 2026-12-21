@@ -20,9 +20,6 @@ clap = { version = "4.5.57", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
 
-[build-dependencies]
-tonic-build = { version = "0.12" }
-
 [dev-dependencies]
 unftp-sbe-anttp = { path = "crates/unftp-sbe-anttp" }
 suppaftp = { version = "6.2.0", features = ["async"] }
