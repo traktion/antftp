@@ -1,0 +1,21 @@
+As a AntFTP user
+I want to be able to resolve names using the PNR gRPC instead of pointer RPC
+So that I can resolve public names, even if I do not own them
+
+Given PNR should be used to manage name to address resolving
+When resolving names
+Then use PNR gRPC (pnr.proto) calls to 
+
+Implementation Notes
+
+- Place any unit tests at the bottom of the same file as the associated production code
+- Increment patch version of anttp package in Cargo.toml
+- Create a copy of this issue description and save to /spec using the name of this issue as the filename (with lower underscore case, starting with the 5 char padded issue number, e.g. 00001_issue_title.txt)
+- Update unit tests to validate the changes
+- Rename Anttp.pointer_name struct variable to Anttp.archive_name
+- Rename Anttp.update_pointer_with_store function to Anttp.update_pnr_with_store
+- Rename Anttp.resolve_pointer function to Anttp.resolve_pnr
+- Rename Anttp.new_with_pointer to Anttp.new_with_pnr
+- Replace PointerServiceClient with PnrServiceClient
+- Update build.rs to build pnr.proto to build PnrServiceClient
+

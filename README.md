@@ -5,7 +5,7 @@ AntFTP is an FTP server designed to bridge FTP commands to **AntTP** via gRPC an
 ## Features
 
 - **AntTP Integration**: Directly interacts with AntTP archives using gRPC.
-- **Pointer Support**: Can resolve archive addresses via AntTP pointers.
+- **PNR Support**: Can resolve archive addresses from AntTP PNR (Pointer Name Resolver) names, using the zone's root record.
 - **Rclone Compatibility**: Works seamlessly with `rclone` to provide a FUSE mount over FTP.
 
 ## Design
@@ -26,12 +26,12 @@ graph LR
 You can run AntFTP with the following arguments:
 
 - `-a`, `--archive <ARCHIVE>`: The AntTP archive hash to use. (Default: `efdcdc93db39d5ffef254f9bb3e069fc6315a1054f20a8b00343629f7773663b`)
-- `-p`, `--pointer-name <POINTER_NAME>`: Optional pointer name to resolve the archive address from AntTP.
+- `-p`, `--pnr-name <PNR_NAME>`: Optional PNR name to resolve the archive address from AntTP (the zone's root `""` record). Uploads and deletes update this record, so the zone must be mutable; immutable zones are read-only.
 - `-l`, `--listen-address <LISTEN_ADDRESS>`: The address and port the FTP server will listen on. (Default: `127.0.0.1:2121`)
-- `-n`, `--network-sync-timer <MINUTES>`: Network sync interval in minutes. Only used when a pointer is provided. (Default: `10`)
+- `-n`, `--network-sync-timer <MINUTES>`: Network sync interval in minutes. Only used when a PNR name is provided. (Default: `10`)
 
 ### Network Syncing
-When a pointer name is provided via `-p`, AntFTP periodically synchronizes the current archive state to the Autonomi network. The sync timer (`-n`) determines how often (in minutes) AntFTP checks if the archive has changed and pushes any updates to the network. This ensures that your data is eventually persisted to the decentralized network while allowing for fast, local-first iterations.
+When a PNR name is provided via `-p`, AntFTP periodically synchronizes the current archive state to the Autonomi network. The sync timer (`-n`) determines how often (in minutes) AntFTP checks if the archive has changed and pushes any updates to the network. This ensures that your data is eventually persisted to the decentralized network while allowing for fast, local-first iterations.
 
 Example:
 ```bash
