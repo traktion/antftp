@@ -1,6 +1,6 @@
 [package]
 name = "unftp-sbe-anttp"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 authors = ["Paul Green"]
 description = "unFTP server library for connecting with AntTP"
@@ -26,3 +26,5 @@ log = "0.4"
 
 [build-dependencies]
 tonic-build = "0.12"
+[dev-dependencies]
+tokio-stream = { version = "0.1.17", features = ["net"] }

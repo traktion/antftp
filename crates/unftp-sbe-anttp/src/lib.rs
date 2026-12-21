@@ -2,8 +2,8 @@ pub mod proto;
 
 use crate::proto::archive::archive_service_client::ArchiveServiceClient;
 use crate::proto::archive::{GetArchiveRequest, UpdateArchiveRequest, TruncateArchiveRequest, File};
-use crate::proto::pointer::pointer_service_client::PointerServiceClient;
-use crate::proto::pointer::{UpdatePointerRequest, Pointer};
+use crate::proto::pnr::pnr_service_client::PnrServiceClient;
+use crate::proto::pnr::{GetPnrRequest, PnrRecord, PnrRecordType, PnrZone, UpdatePnrRecordRequest};
 use async_trait::async_trait;
 use unftp_core::auth::UserDetail;
 use unftp_core::storage::{Fileinfo, Metadata, Permissions, Result, StorageBackend, Error, ErrorKind};
@@ -13,18 +13,78 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use log::debug;
 use tokio::io::AsyncReadExt;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tonic::transport::Channel;
 
 pub mod ext;
 pub use ext::ServerExt;
 
+/// PNR record key holding the archive address: the zone's root (bare name) record.
+pub const ARCHIVE_RECORD: &str = "";
+
+/// The archive record of a PNR zone, as resolved from AntTP.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedArchive {
+    pub address: String,
+    pub ttl: u64,
+    /// Mutable zones have a personal pointer and can be updated by their owner.
+    pub is_mutable: bool,
+}
+
+impl ResolvedArchive {
+    /// Extracts the archive record from a PNR zone. Only an `A` root record holds an address.
+    pub fn from_zone(zone: &PnrZone) -> std::result::Result<Self, String> {
+        let record = zone.records.get(ARCHIVE_RECORD)
+            .ok_or_else(|| format!("PNR zone '{}' has no root record", zone.name))?;
+        if record.record_type != PnrRecordType::A as i32 {
+            return Err(format!("PNR zone '{}' root record is not an A record", zone.name));
+        }
+        let address = record.address.clone().filter(|address| !address.is_empty())
+            .ok_or_else(|| format!("PNR zone '{}' root record has no address", zone.name))?;
+        Ok(ResolvedArchive {
+            address,
+            ttl: record.ttl,
+            is_mutable: zone.personal_address.is_some(),
+        })
+    }
+}
+
+/// Looks up the PNR zone `name` and returns its archive record.
+pub async fn get_archive_record(pnr_client: &PnrServiceClient<Channel>, name: &str) -> std::result::Result<ResolvedArchive, String> {
+    let mut client = pnr_client.clone();
+    let response = client.get_pnr(tonic::Request::new(GetPnrRequest { name: name.to_string(), ..Default::default() })).await
+        .map_err(|e| format!("Failed to resolve PNR name '{}': {}", name, e))?;
+    let zone = response.into_inner().pnr_zone
+        .ok_or_else(|| format!("PNR zone '{}' not found in response", name))?;
+    ResolvedArchive::from_zone(&zone)
+}
+
+/// Points the archive (`A`) record of the PNR zone `name` at `address`, keeping its TTL.
+pub async fn update_archive_record(pnr_client: &PnrServiceClient<Channel>, name: &str, address: String, ttl: u64, store_type: Option<String>) -> std::result::Result<(), String> {
+    let mut client = pnr_client.clone();
+    let request = tonic::Request::new(UpdatePnrRecordRequest {
+        name: name.to_string(),
+        record: ARCHIVE_RECORD.to_string(),
+        pnr_record: Some(PnrRecord { address: Some(address), record_type: PnrRecordType::A as i32, ttl, text: None }),
+        store_type,
+        data_seed: None,
+    });
+    client.update_pnr_record(request).await
+        .map(|_| ())
+        .map_err(|e| format!("failed to update PNR '{}': {}", name, e))
+}
+
 #[derive(Debug, Clone)]
 pub struct Anttp {
     client: ArchiveServiceClient<Channel>,
-    pointer_client: PointerServiceClient<Channel>,
+    pnr_client: PnrServiceClient<Channel>,
     address: Arc<RwLock<String>>,
-    pointer_name: Option<String>,
+    archive_name: Option<String>,
+    /// Last archive record resolved from the PNR zone, if a name is configured.
+    resolved: Arc<RwLock<Option<ResolvedArchive>>>,
+    /// Serialises writes to the archive and its PNR record. Share it with anything else that
+    /// updates the record (e.g. a network sync job), so one update cannot revert another.
+    pnr_lock: Arc<Mutex<()>>,
     store_type: Option<String>,
 }
 
@@ -33,75 +93,65 @@ impl Anttp {
         let endpoint = std::env::var("ANTTP_GRPC_ENDPOINT").unwrap_or_else(|_| "http://localhost:18887".to_string());
         let channel = tonic::transport::Channel::from_shared(endpoint)?.connect_lazy();
         let client = ArchiveServiceClient::new(channel.clone());
-        let pointer_client = PointerServiceClient::new(channel);
-        let store_type = Some("disk".to_string());
-        Ok(Anttp {
-            client,
-            pointer_client,
-            address: Arc::new(RwLock::new(address)),
-            pointer_name: None,
-            store_type,
-        })
+        let pnr_client = PnrServiceClient::new(channel);
+        Ok(Self::with_clients(client, pnr_client, address, None, Arc::new(Mutex::new(()))))
     }
 
-    pub fn new_with_pointer(address: String, pointer_client: PointerServiceClient<Channel>, pointer_name: String) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    /// `pnr_lock` is held while the archive and its PNR record are updated: pass the same lock
+    /// to every instance (one is created per FTP session) and to any other writer of the record.
+    pub fn new_with_pnr(address: String, pnr_client: PnrServiceClient<Channel>, archive_name: String, pnr_lock: Arc<Mutex<()>>) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let endpoint = std::env::var("ANTTP_GRPC_ENDPOINT").unwrap_or_else(|_| "http://localhost:18887".to_string());
         let channel = tonic::transport::Channel::from_shared(endpoint)?.connect_lazy();
         let client = ArchiveServiceClient::new(channel);
-        let store_type = Some("disk".to_string());
-        Ok(Anttp {
-            client,
-            pointer_client,
-            address: Arc::new(RwLock::new(address)),
-            pointer_name: Some(pointer_name),
-            store_type,
-        })
+        Ok(Self::with_clients(client, pnr_client, address, Some(archive_name), pnr_lock))
     }
 
-    async fn resolve_pointer(&self) -> Result<()> {
-        if let Some(ref pointer_name) = self.pointer_name {
-            let mut client = self.pointer_client.clone();
-            let req = tonic::Request::new(crate::proto::pointer::GetPointerRequest {
-                address: pointer_name.to_string(),
-                data_key: None,
-            });
+    fn with_clients(client: ArchiveServiceClient<Channel>, pnr_client: PnrServiceClient<Channel>, address: String, archive_name: Option<String>, pnr_lock: Arc<Mutex<()>>) -> Self {
+        Anttp {
+            client,
+            pnr_client,
+            address: Arc::new(RwLock::new(address)),
+            archive_name,
+            resolved: Arc::new(RwLock::new(None)),
+            pnr_lock,
+            store_type: Some("disk".to_string()),
+        }
+    }
 
-            match client.get_pointer(req).await {
-                Ok(resp) => {
-                    if let Some(pointer) = resp.into_inner().pointer {
-                        let mut address = self.address.write().await;
-                        *address = pointer.content;
-                        return Ok(());
-                    }
-                    return Err(Error::new(ErrorKind::PermanentFileNotAvailable, "Pointer not found in response"));
-                }
-                Err(e) => {
-                    return Err(Error::new(ErrorKind::PermanentFileNotAvailable, format!("Failed to resolve pointer '{}': {}", pointer_name, e)));
-                }
-            }
+    /// Resolves the archive address from the PNR zone, if an archive name is configured.
+    async fn resolve_pnr(&self) -> Result<()> {
+        if let Some(ref archive_name) = self.archive_name {
+            let resolved = get_archive_record(&self.pnr_client, archive_name).await
+                .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))?;
+            debug!("Resolved PNR name '{}' to archive [{}]", archive_name, resolved.address);
+            *self.address.write().await = resolved.address.clone();
+            *self.resolved.write().await = Some(resolved);
         }
         Ok(())
     }
 
-    async fn update_pointer_with_store(&self, new_address: String, store_type: Option<String>) -> Result<()> {
-        if let Some(ref pointer_name) = self.pointer_name {
-            let mut pointer_client = self.pointer_client.clone();
-            let request = tonic::Request::new(UpdatePointerRequest {
-                address: pointer_name.clone(),
-                pointer: Some(Pointer {
-                    name: Some(pointer_name.clone()),
-                    content: new_address,
-                    address: None,
-                    counter: None,
-                    cost: None,
-                }),
-                store_type,
-                data_key: None,
-            });
+    /// Takes the write lock and resolves the latest archive address, refusing writes to
+    /// immutable PNR zones. Hold the returned guard until the PNR record has been updated.
+    async fn resolve_pnr_for_write(&self) -> Result<OwnedMutexGuard<()>> {
+        let guard = self.pnr_lock.clone().lock_owned().await;
+        self.resolve_pnr().await?;
+        if let (Some(archive_name), Some(resolved)) = (&self.archive_name, self.resolved.read().await.as_ref()) {
+            if !resolved.is_mutable {
+                return Err(Error::new(ErrorKind::PermissionDenied, format!("PNR zone '{}' is immutable", archive_name)));
+            }
+        }
+        Ok(guard)
+    }
 
-            pointer_client.update_pointer(request).await.map_err(|e| {
-                Error::new(ErrorKind::PermanentFileNotAvailable, format!("failed to update pointer: {}", e))
-            })?;
+    async fn update_pnr_with_store(&self, new_address: String, store_type: Option<String>) -> Result<()> {
+        if let Some(ref archive_name) = self.archive_name {
+            let mut resolved_guard = self.resolved.write().await;
+            let ttl = resolved_guard.as_ref().map(|r| r.ttl).unwrap_or_default();
+            update_archive_record(&self.pnr_client, archive_name, new_address.clone(), ttl, store_type).await
+                .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))?;
+            if let Some(resolved) = resolved_guard.as_mut() {
+                resolved.address = new_address;
+            }
         }
         Ok(())
     }
@@ -126,7 +176,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
 
     async fn metadata<P: AsRef<Path> + Send + Debug>(&self, _user: &User, path: P) -> Result<Self::Metadata> {
         debug!("FTP command: METADATA for path {:?}", path.as_ref());
-        self.resolve_pointer().await?;
+        self.resolve_pnr().await?;
         let mut path_str = path.as_ref().to_string_lossy().into_owned();
         if path_str == "." {
             path_str = "".to_string();
@@ -161,7 +211,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
         P: AsRef<Path> + Send + Debug,
     {
         debug!("FTP command: LIST for path {:?}", path.as_ref());
-        self.resolve_pointer().await?;
+        self.resolve_pnr().await?;
         let path_str = path.as_ref().to_string_lossy().into_owned();
         let mut client = self.client.clone();
         let address = self.address.read().await.clone();
@@ -198,7 +248,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
 
     async fn get<P: AsRef<Path> + Send + Debug>(&self, _user: &User, path: P, _start_pos: u64) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>> {
         debug!("FTP command: GET for path {:?}", path.as_ref());
-        self.resolve_pointer().await?;
+        self.resolve_pnr().await?;
         let path_str = path.as_ref().to_string_lossy().into_owned();
         let mut client = self.client.clone();
         let address = self.address.read().await.clone();
@@ -234,6 +284,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
         bytes.read_to_end(&mut content).await
             .map_err(|e| Error::new(ErrorKind::LocalError, e))?;
         let len = content.len() as u64;
+        let _write_guard = self.resolve_pnr_for_write().await?;
 
         let path_ref = path.as_ref();
         let path_str = path_ref.parent().unwrap_or(Path::new("")).to_str().unwrap_or_default().to_string();
@@ -257,8 +308,8 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
         if let Some(new_address) = response.into_inner().address {
             *address_guard = new_address.clone();
             drop(address_guard);
-            // Update pointer to point to the new archive address if configured
-            self.update_pointer_with_store(new_address, self.store_type.clone()).await?;
+            // Update the PNR archive record to point to the new archive address if configured
+            self.update_pnr_with_store(new_address, self.store_type.clone()).await?;
         } else {
             drop(address_guard);
         }
@@ -268,6 +319,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
 
     async fn del<P: AsRef<Path> + Send + Debug>(&self, _user: &User, path: P) -> Result<()> {
         debug!("FTP command: DEL for path {:?}", path.as_ref());
+        let _write_guard = self.resolve_pnr_for_write().await?;
         let path_str = path.as_ref().to_string_lossy().into_owned();
         let mut client = self.client.clone();
         let mut address_guard = self.address.write().await;
@@ -284,8 +336,8 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
         if let Some(new_address) = response.into_inner().address {
             *address_guard = new_address.clone();
             drop(address_guard);
-            // Update pointer to point to the new archive address if configured
-            self.update_pointer_with_store(new_address, self.store_type.clone()).await?;
+            // Update the PNR archive record to point to the new archive address if configured
+            self.update_pnr_with_store(new_address, self.store_type.clone()).await?;
         } else {
             drop(address_guard);
         }
@@ -299,6 +351,7 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
 
     async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _user: &User, path: P) -> Result<()> {
         debug!("FTP command: MKD for path {:?}", path.as_ref());
+        let _write_guard = self.resolve_pnr_for_write().await?;
         let path_str = path.as_ref().to_string_lossy().into_owned();
         
         let mut client = self.client.clone();
@@ -320,8 +373,8 @@ impl<User: UserDetail> StorageBackend<User> for Anttp {
         if let Some(new_address) = response.into_inner().address {
             *address_guard = new_address.clone();
             drop(address_guard);
-            // Update pointer to point to the new archive address if configured
-            self.update_pointer_with_store(new_address, self.store_type.clone()).await?;
+            // Update the PNR archive record to point to the new archive address if configured
+            self.update_pnr_with_store(new_address, self.store_type.clone()).await?;
         } else {
             drop(address_guard);
         }
@@ -424,11 +477,162 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_pointer_none() {
+    async fn test_resolve_pnr_none() {
         let addr = "some_address".to_string();
         let anttp = Anttp::new(addr).unwrap();
-        // Should succeed immediately as there is no pointer
-        let result: Result<()> = anttp.resolve_pointer().await;
+        // Should succeed immediately as there is no archive name
+        let result: Result<()> = anttp.resolve_pnr().await;
         result.unwrap();
+        // Writes are allowed without an archive name
+        anttp.resolve_pnr_for_write().await.unwrap();
+        assert_eq!(*anttp.address.read().await, "some_address");
+    }
+
+    fn zone(records: Vec<(&str, &str, u64)>, personal_address: Option<&str>) -> PnrZone {
+        PnrZone {
+            name: "traktion".to_string(),
+            records: records.into_iter()
+                .map(|(key, address, ttl)| (key.to_string(), PnrRecord { address: Some(address.to_string()), record_type: PnrRecordType::A as i32, ttl, text: None }))
+                .collect(),
+            resolver_address: Some("resolver".to_string()),
+            personal_address: personal_address.map(|s| s.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_resolved_archive_from_mutable_zone() {
+        let resolved = ResolvedArchive::from_zone(&zone(vec![("", "archive1", 60), ("www", "other", 30)], Some("personal"))).unwrap();
+        assert_eq!(resolved, ResolvedArchive { address: "archive1".to_string(), ttl: 60, is_mutable: true });
+    }
+
+    #[test]
+    fn test_resolved_archive_from_immutable_zone() {
+        let resolved = ResolvedArchive::from_zone(&zone(vec![("", "archive1", 99999)], None)).unwrap();
+        assert!(!resolved.is_mutable);
+        assert_eq!(resolved.ttl, 99999);
+    }
+
+    #[test]
+    fn test_resolved_archive_rejects_non_a_root_record() {
+        let mut txt_zone = zone(vec![], None);
+        txt_zone.records.insert(ARCHIVE_RECORD.to_string(), PnrRecord { address: None, record_type: PnrRecordType::Txt as i32, ttl: 60, text: Some("hello".to_string()) });
+        assert!(ResolvedArchive::from_zone(&txt_zone).unwrap_err().contains("not an A record"));
+    }
+
+    #[test]
+    fn test_resolved_archive_missing_root_record() {
+        assert!(ResolvedArchive::from_zone(&zone(vec![("www", "other", 30)], None)).is_err());
+        assert!(ResolvedArchive::from_zone(&zone(vec![("", "", 30)], None)).is_err());
+    }
+
+    /// In-process PnrService holding a single zone, recording record updates.
+    mod mock_pnr {
+        use super::*;
+        use crate::proto::pnr::pnr_service_server::{PnrService, PnrServiceServer};
+        use crate::proto::pnr::{CreatePnrRequest, GetPnrRecordRequest, PnrRecordResponse, PnrResponse, UpdatePnrRequest};
+        use tonic::{Request, Response, Status};
+
+        pub struct MockPnr {
+            pub zone: Arc<RwLock<PnrZone>>,
+        }
+
+        #[tonic::async_trait]
+        impl PnrService for MockPnr {
+            async fn create_pnr(&self, _: Request<CreatePnrRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
+                Err(Status::unimplemented("create_pnr"))
+            }
+            async fn update_pnr(&self, _: Request<UpdatePnrRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
+                Err(Status::unimplemented("update_pnr"))
+            }
+            async fn get_pnr_record(&self, _: Request<GetPnrRecordRequest>) -> std::result::Result<Response<PnrRecordResponse>, Status> {
+                Err(Status::unimplemented("get_pnr_record"))
+            }
+            async fn update_pnr_record(&self, request: Request<UpdatePnrRecordRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
+                let req = request.into_inner();
+                let mut zone = self.zone.write().await;
+                if req.name != zone.name {
+                    return Err(Status::not_found("unknown zone"));
+                }
+                if zone.personal_address.is_none() {
+                    return Err(Status::invalid_argument("Cannot update an immutable PNR zone"));
+                }
+                zone.records.insert(req.record, req.pnr_record.unwrap());
+                Ok(Response::new(PnrResponse { pnr_zone: Some(zone.clone()) }))
+            }
+            async fn get_pnr(&self, request: Request<GetPnrRequest>) -> std::result::Result<Response<PnrResponse>, Status> {
+                let zone = self.zone.read().await;
+                if request.into_inner().name != zone.name {
+                    return Err(Status::not_found("unknown zone"));
+                }
+                Ok(Response::new(PnrResponse { pnr_zone: Some(zone.clone()) }))
+            }
+        }
+
+        /// Starts the mock server and returns a client connected to it.
+        pub async fn start(zone: PnrZone) -> (PnrServiceClient<Channel>, Arc<RwLock<PnrZone>>) {
+            let zone = Arc::new(RwLock::new(zone));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = PnrServiceServer::new(MockPnr { zone: zone.clone() });
+            tokio::spawn(tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+            let channel = Channel::from_shared(format!("http://{}", addr)).unwrap().connect().await.unwrap();
+            (PnrServiceClient::new(channel), zone)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pnr_sets_archive_address() {
+        let (pnr_client, _) = mock_pnr::start(zone(vec![("", "archive1", 60)], None)).await;
+        let anttp = Anttp::new_with_pnr("initial".to_string(), pnr_client, "traktion".to_string(), Arc::new(Mutex::new(()))).unwrap();
+        anttp.resolve_pnr().await.unwrap();
+        assert_eq!(*anttp.address.read().await, "archive1");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pnr_unknown_name() {
+        let (pnr_client, _) = mock_pnr::start(zone(vec![("", "archive1", 60)], None)).await;
+        let anttp = Anttp::new_with_pnr("initial".to_string(), pnr_client, "unknown".to_string(), Arc::new(Mutex::new(()))).unwrap();
+        let err = anttp.resolve_pnr().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+    }
+
+    #[tokio::test]
+    async fn test_write_to_immutable_pnr_is_denied() {
+        let (pnr_client, _) = mock_pnr::start(zone(vec![("", "archive1", 60)], None)).await;
+        let anttp = Anttp::new_with_pnr("initial".to_string(), pnr_client, "traktion".to_string(), Arc::new(Mutex::new(()))).unwrap();
+        let err = anttp.resolve_pnr_for_write().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn test_write_holds_shared_pnr_lock() {
+        let (pnr_client, _) = mock_pnr::start(zone(vec![("", "archive1", 60)], Some("personal"))).await;
+        let pnr_lock = Arc::new(Mutex::new(()));
+        let anttp = Anttp::new_with_pnr("initial".to_string(), pnr_client, "traktion".to_string(), pnr_lock.clone()).unwrap();
+        let guard = anttp.resolve_pnr_for_write().await.unwrap();
+        assert!(pnr_lock.try_lock().is_err(), "other writers must wait while a write is in progress");
+        drop(guard);
+        assert!(pnr_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_update_pnr_with_store_updates_root_record() {
+        let (pnr_client, zone_state) = mock_pnr::start(zone(vec![("", "archive1", 120), ("www", "other", 30)], Some("personal"))).await;
+        let anttp = Anttp::new_with_pnr("initial".to_string(), pnr_client, "traktion".to_string(), Arc::new(Mutex::new(()))).unwrap();
+        anttp.resolve_pnr_for_write().await.unwrap();
+        anttp.update_pnr_with_store("archive2".to_string(), Some("disk".to_string())).await.unwrap();
+
+        let zone = zone_state.read().await;
+        let root = zone.records.get(ARCHIVE_RECORD).unwrap();
+        assert_eq!(root.address.as_deref(), Some("archive2"));
+        assert_eq!(root.ttl, 120, "existing TTL is preserved");
+        assert_eq!(zone.records.get("www").unwrap().address.as_deref(), Some("other"), "other records untouched");
+        drop(zone);
+
+        anttp.resolve_pnr().await.unwrap();
+        assert_eq!(*anttp.address.read().await, "archive2");
     }
 }

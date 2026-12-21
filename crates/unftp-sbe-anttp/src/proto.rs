@@ -9,3 +9,7 @@ pub mod public_archive {
 pub mod pointer {
     tonic::include_proto!("pointer");
 }
+
+pub mod pnr {
+    tonic::include_proto!("pnr");
+}
