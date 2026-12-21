@@ -90,7 +90,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
- "tonic-build",
  "unftp-sbe-anttp",
 ]
 
